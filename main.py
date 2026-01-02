@@ -157,6 +157,7 @@ def send_email(results_list):
     <html>
     <body style="font-family: sans-serif;">
         <h2 style="color: #2c3e50;">【在庫あり】植物販売リスト（価格の安い順）</h2>
+        <h2> https://haomiru.shop/view/category/ct1-1?page=1</h2>
         <p>現在、販売中の商品は <strong>{len(sorted_data)} 件</strong> です。</p>
         <table style="border-collapse:collapse; width:100%; max-width: 600px;">
             <thead>
