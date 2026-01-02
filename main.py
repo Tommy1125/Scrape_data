@@ -20,6 +20,7 @@ load_dotenv()
 
 def scrape_haomiru():
     chrome_options = Options()
+    # GitHub Actionsで動かす場合はヘッドレスモード（画面なし）にする
     if os.environ.get("GITHUB_ACTIONS") == "true":
         chrome_options.add_argument("--headless")
     
@@ -27,6 +28,7 @@ def scrape_haomiru():
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument('--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
 
+    # WebDriverのセットアップ
     service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=chrome_options)
     
@@ -38,14 +40,16 @@ def scrape_haomiru():
             url = f"https://haomiru.shop/view/category/ct1-1?page={page}"
             print(f"ページ {page} を取得中...")
             driver.get(url)
-            time.sleep(5) # 読み込み待ち
+            
+            # ページ読み込み時間を十分に確保
+            time.sleep(5) 
 
-            # 商品名要素を取得
+            # 1. 商品名要素をすべて取得
             names = driver.find_elements(By.CLASS_NAME, "name")
             
-            # もし商品が見つからなければ、最後のページを超えたと判断して終了
+            # 商品が見つからなければ、最後のページを超えたと判断して終了
             if not names:
-                print("次のページがないため終了します。")
+                print(f"ページ {page} に商品が見つからないため、終了します。")
                 break
 
             for name_el in names:
@@ -53,31 +57,47 @@ def scrape_haomiru():
                     product_name = name_el.text.strip()
                     if not product_name: continue
 
-                    parent = name_el.find_element(By.XPATH, "./..") 
+                    # 2. 親要素である <a> タグを取得（ここにURLと価格が含まれている）
+                    # <a> <span class="name">...</span> <span class="price">...</span> </a>
+                    link_element = name_el.find_element(By.XPATH, "./..") 
                     
+                    # 3. 商品詳細ページのURLを取得
+                    product_url = link_element.get_attribute("href")
+                    
+                    # 4. 価格を取得
                     try:
-                        price = parent.find_element(By.CLASS_NAME, "price").text.strip()
+                        price = link_element.find_element(By.CLASS_NAME, "price").text.strip()
                     except:
                         price = "価格不明"
 
-                    is_soldout = "soldout" in parent.get_attribute("innerHTML").lower()
+                    # 5. 売り切れ判定（親要素のHTML内に soldout というクラス名があるか確認）
+                    # または figure 等に soldout クラスがついている場合を考慮
+                    inner_html = link_element.get_attribute("innerHTML").lower()
+                    is_soldout = "soldout" in inner_html
                     status = "[売り切れ]" if is_soldout else "[販売中]"
                     
-                    all_results.append(f"{status} {product_name} : {price}")
-                except:
+                    # 結果を : 区切りで追加
+                    all_results.append(f"{status} {product_name} : {price} : {product_url}")
+                except Exception as e:
+                    # 1件エラーがあっても他の商品は処理を続ける
+                    print(f"商品取得スキップ: {e}")
                     continue
             
-            # 無限ループ防止（最大10ページ程度に制限しておくと安全）
+            # 無限ループ防止（必要に応じて調整）
             if page >= 10:
+                print("最大ページ数に達しました。")
                 break
                 
             page += 1
 
+        # 全データを1つの文字列にまとめて返す
         return "\n".join(all_results)
 
+    except Exception as e:
+        print(f"スクレイピング中に致命的なエラーが発生しました: {e}")
+        return ""
     finally:
         driver.quit()
-
 import re
 from email.mime.multipart import MIMEMultipart
 
@@ -89,7 +109,7 @@ from email.mime.multipart import MIMEMultipart
 
 def send_email(results_list):
     """
-    results_list: ["status name : price", ...] のリストを受け取る
+    results_list: ["status name : price : url", ...] のリストを受け取る
     """
     FROM_ADDRESS = os.environ.get("GMAIL_ADDRESS")
     MY_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD")
@@ -102,67 +122,66 @@ def send_email(results_list):
     # 1. データの整形とフィルタリング
     parsed_data = []
     for line in results_list:
-        # 空行や無効な行をスキップ
         if " : " not in line:
             continue
             
-        # 「販売中」が含まれている、かつ「売り切れ」が含まれていないことを確認
         if "[販売中]" in line and "[売り切れ]" not in line:
             try:
-                # 文字列を分割
-                # 例: "[販売中] 商品名 : ￥1,210"
+                # 分割して商品名、価格、URLを取得
                 content = line.replace("[販売中] ", "").strip()
                 parts = content.split(" : ")
                 
-                if len(parts) < 2:
+                if len(parts) < 3: # 名前、価格、URLの3つが必要
                     continue
                     
                 name = parts[0]
                 price_str = parts[1]
+                product_url = parts[2]
                 
-                # 数字以外をすべて取り除いて数値化（カンマや￥、空文字対策）
                 price_val = re.sub(r'\D', '', price_str)
                 price_num = int(price_val) if price_val else 0
                 
                 parsed_data.append({
                     "name": name, 
                     "price_str": price_str, 
-                    "price_num": price_num
+                    "price_num": price_num,
+                    "url": product_url
                 })
             except Exception as e:
-                print(f"行の解析中にエラー（スキップします）: {line} -> {e}")
+                print(f"行の解析エラー: {e}")
                 continue
 
-    # 2. 価格の安い順にソート
+    # 2. 安い順にソート
     sorted_data = sorted(parsed_data, key=lambda x: x["price_num"])
 
-    # 販売中が0件の場合の処理
     if not sorted_data:
-        print("判定の結果、送信対象となる『販売中』の商品が見つかりませんでした。")
-        # デバッグ用に受け取ったリストの最初の3件を表示
-        print(f"受信データサンプル: {results_list[:3]}")
+        print("送信対象となる『販売中』の商品が見つかりませんでした。")
         return
 
-    # 3. HTMLテーブルの作成
+    # 3. HTMLテーブルの作成（商品名にリンクを付与）
     table_rows = ""
     for item in sorted_data:
         table_rows += f"""
         <tr>
-            <td style="border:1px solid #ccc; padding:8px;">{item['name']}</td>
+            <td style="border:1px solid #ccc; padding:8px;">
+                <a href="{item['url']}" style="color: #1a73e8; text-decoration: none;">{item['name']}</a>
+            </td>
             <td style="border:1px solid #ccc; padding:8px; text-align:right;">{item['price_str']}</td>
         </tr>
         """
 
     html_body = f"""
     <html>
-    <body style="font-family: sans-serif;">
+    <body style="font-family: sans-serif; color: #333;">
         <h2 style="color: #2c3e50;">【在庫あり】植物販売リスト（価格の安い順）</h2>
-        <h2> https://haomiru.shop/view/category/ct1-1?page=1</h2>
-        <p>現在、販売中の商品は <strong>{len(sorted_data)} 件</strong> です。</p>
+        <p style="margin-bottom: 20px;">
+            <a href="https://haomiru.shop/view/category/ct1-1?page=1" style="background-color: #4CAF50; color: white; padding: 10px 15px; text-decoration: none; border-radius: 5px;">ショップのカテゴリページを見る</a>
+        </p>
+        <p>現在、販売中の商品は <strong>{len(sorted_data)} 件</strong> です。商品名をクリックすると詳細ページへ移動します。</p>
         <table style="border-collapse:collapse; width:100%; max-width: 600px;">
             <thead>
                 <tr style="background-color:#f2f2f2; text-align: left;">
-                    <th style="border:1px solid #ccc; padding:8px;">商品名</th>
+                    <th style="border:1px solid #ccc; padding:8px;">商品名（クリックで移動）</th>
                     <th style="border:1px solid #ccc; padding:8px; width: 120px;">価格</th>
                 </tr>
             </thead>
@@ -175,7 +194,7 @@ def send_email(results_list):
     </html>
     """
 
-    # 4. メールの作成 (HTML形式)
+    # 4. メールの作成
     msg = MIMEMultipart()
     msg['Subject'] = f"【自動配信】植物販売中リスト（全{len(sorted_data)}件）"
     msg['From'] = FROM_ADDRESS
@@ -188,7 +207,7 @@ def send_email(results_list):
         smtpobj.login(FROM_ADDRESS, MY_PASSWORD)
         smtpobj.sendmail(FROM_ADDRESS, TO_ADDRESS, msg.as_string())
         smtpobj.close()
-        print(f"HTMLメール送信成功！ (販売中: {len(sorted_data)}件)")
+        print(f"HTMLメール送信成功！ (リンク付き: {len(sorted_data)}件)")
     except Exception as e:
         print(f"メール送信エラー: {e}")
 
@@ -196,34 +215,47 @@ import requests
 import json
 
 def save_to_spreadsheet(data_list):
-    # GitHubのSecrets「GAS_URL」を使用（直書きよりSecrets推奨です）
     gas_url = os.environ.get("GAS_URL")
-    # テスト用に一時的に直書きされている場合はこちらが優先されます
     if not gas_url:
         print("GASのURLが設定されていません。")
         return
 
     formatted_data = []
     for line in data_list:
+        # URLが含まれるため、分割の条件をチェック
+        # 期待される形式: "[ステータス] 名前 : 価格 : URL"
         if " : " in line:
-            status_name, price_str = line.split(" : ")
-            status = status_name.split(" ")[0]
-            name = status_name.replace(status, "").strip()
+            parts = line.split(" : ")
             
-            # --- 価格を数値に変換する処理を追加 ---
-            try:
-                # 数字以外の文字（￥, カンマ, 税込など）をすべて削除
-                price_num = int(re.sub(r'\D', '', price_str))
-            except:
-                price_num = 0  # 変換できない場合は0にする
-            
-            formatted_data.append([status, name, price_num])
+            # 要素が3つ（ステータス名、価格、URL）あるか確認
+            if len(parts) >= 3:
+                status_name = parts[0]
+                price_str = parts[1]
+                url = parts[2] # URLを取得
 
+                # ステータスと名前を分離
+                status = status_name.split(" ")[0] # [販売中]
+                name = status_name.replace(status, "").strip()
+                
+                # 価格を数値に変換
+                try:
+                    price_num = int(re.sub(r'\D', '', price_str))
+                except:
+                    price_num = 0
+                
+                # スプレッドシートの1行分を作成（4列目としてURLを追加）
+                formatted_data.append([status, name, price_num, url])
+
+    # GASに送るデータを作成
     payload = {"data": formatted_data}
     
     try:
-        # JSON形式で送信
-        response = requests.post(gas_url, data=json.dumps(payload), headers={'Content-Type': 'application/json'})
+        response = requests.post(
+            gas_url, 
+            data=json.dumps(payload), 
+            headers={'Content-Type': 'application/json'},
+            timeout=10 # タイムアウト設定を追加しておくと安全
+        )
         print("スプレッドシートへの保存結果:", response.text)
     except Exception as e:
         print("スプレッドシート保存エラー:", e)
