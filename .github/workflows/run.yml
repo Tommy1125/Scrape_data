@@ -2,8 +2,8 @@ name: Plant Scraper Bot
 
 on:
   schedule:
-    # 日本時間 金曜日 18:00 (UTC 9:00) に実行
-    - cron: '0 9 * * 5'
+    # 毎日 日本時間 09:00 (UTC 00:00) に実行
+    - cron: '0 0 * * *'
   workflow_dispatch:
 
 jobs:
